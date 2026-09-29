@@ -12,8 +12,10 @@ import {
   WorkItemExpand
 } from 'azure-devops-extension-api/WorkItemTracking';
 import { WorkItemTrackingRestClient } from 'azure-devops-extension-api/WorkItemTracking/WorkItemTrackingClient';
+import { TimeFrame } from 'azure-devops-extension-api/Work';
 import { WorkRestClient } from 'azure-devops-extension-api/Work/WorkClient';
 import { parentIdOf, resolveRollups } from '../utils/rollup';
+import { isValidWorkItemId } from '../utils/orphans';
 
 /**
  * Ids per request. The API allows 200, but a large batch is the slowest and most
@@ -45,6 +47,14 @@ const CORE_FIELDS = [
  */
 type FetchStrategy = 'fields' | 'relations' | 'core';
 const STRATEGIES: FetchStrategy[] = ['fields', 'relations', 'core'];
+
+/**
+ * The Project security namespace, and its GENERIC_WRITE bit — "Edit
+ * project-level information", which only Project Administrators (and
+ * collection administrators) hold by default.
+ */
+const PROJECT_SECURITY_NAMESPACE = '52d39943-cb85-4d7f-8fa8-c6baac873819';
+const EDIT_PROJECT_INFO_BIT = 2;
 
 /** Ceiling on a single work item request before it is treated as failed */
 const REQUEST_TIMEOUT_MS = 12000;
@@ -97,6 +107,31 @@ const ROLLUP_TYPES = ['Feature', 'Epic'];
 const MAX_ANCESTOR_DEPTH = 4;
 
 /**
+ * A scheduled sprint on the current team's calendar. The report filters by its
+ * dates, not by work item iteration path, so only iterations with both dates
+ * set are ever returned.
+ */
+export interface TeamIteration {
+  path: string;
+  name: string;
+  /** First day of the sprint, YYYY-MM-DD */
+  startDate: string;
+  /** Last day of the sprint, YYYY-MM-DD, inclusive */
+  finishDate: string;
+  isCurrent: boolean;
+}
+
+/**
+ * Iteration dates are date-only values sent as midnight UTC, so they are read
+ * in UTC — local getters would move them a day earlier west of Greenwich.
+ */
+function toUtcDate(value: Date | string | undefined | null): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+}
+
+/**
  * Metadata for a single work item, as far as the current user is allowed to see it
  */
 export interface WorkItemMeta {
@@ -129,6 +164,7 @@ export class WorkItemMetadataService {
   private workClient: WorkRestClient | null = null;
   private projectName = '';
   private projectId = '';
+  private adminCheck: Promise<boolean> | null = null;
   private teamName = '';
   private teamId = '';
   private cache = new Map<number, WorkItemMeta>();
@@ -285,13 +321,13 @@ export class WorkItemMetadataService {
   }
 
   /**
-   * Resolves the current team's active iteration, for defaulting the
-   * Iteration filter — a nice-to-have, not something the report depends on,
-   * so every failure mode here (no team, no active sprint, request failure)
-   * resolves to `null` rather than throwing.
+   * Resolves the current team's scheduled iterations, for the Iteration filter
+   * and its current-sprint default. Not something the rest of the report
+   * depends on, so every failure mode here (no team, request failure) resolves
+   * to an empty list rather than throwing.
    */
-  async getCurrentIterationPath(): Promise<string | null> {
-    if (!this.workClient || !this.teamId) return null;
+  async getTeamIterations(): Promise<TeamIteration[]> {
+    if (!this.workClient || !this.teamId) return [];
 
     const teamContext: TeamContext = {
       project: this.projectName,
@@ -302,13 +338,111 @@ export class WorkItemMetadataService {
 
     try {
       const iterations = await withTimeout(
-        this.workClient.getTeamIterations(teamContext, 'current'),
+        this.workClient.getTeamIterations(teamContext),
         SERVICE_TIMEOUT_MS,
         'getTeamIterations'
       );
-      return iterations[0]?.path ?? null;
+
+      const scheduled: TeamIteration[] = [];
+      for (const iteration of iterations) {
+        const startDate = toUtcDate(iteration.attributes?.startDate);
+        const finishDate = toUtcDate(iteration.attributes?.finishDate);
+        // Unscheduled iterations have no dates to filter by
+        if (!startDate || !finishDate) continue;
+
+        scheduled.push({
+          path: iteration.path,
+          name: iteration.name,
+          startDate,
+          finishDate,
+          isCurrent: iteration.attributes.timeFrame === TimeFrame.Current
+        });
+      }
+      return scheduled.sort((a, b) => a.startDate.localeCompare(b.startDate));
     } catch (error) {
-      console.warn('Current iteration lookup failed:', error);
+      console.warn('Team iteration lookup failed:', error);
+      return [];
+    }
+  }
+
+  /**
+   * Whether the signed-in user is a Project Administrator here, judged by the
+   * permission that role holds by default: "Edit project-level information"
+   * in the Project security namespace. Collection administrators pass too.
+   *
+   * Fails closed — any error answers false — because the answer gates
+   * deleting time entries, and a wrong "yes" loses other people's data.
+   * The result is cached for the session.
+   */
+  isProjectAdministrator(): Promise<boolean> {
+    if (!this.adminCheck) {
+      this.adminCheck = this.checkProjectAdministrator();
+    }
+    return this.adminCheck;
+  }
+
+  private async checkProjectAdministrator(): Promise<boolean> {
+    if (!this.projectId) return false;
+
+    try {
+      const root = await this.resolveRootPath(WorkItemTrackingRestClient.RESOURCE_AREA_ID);
+      const token = `$PROJECT:vstfs:///Classification/TeamProject/${this.projectId}`;
+      const url =
+        `${root}_apis/permissions/${PROJECT_SECURITY_NAMESPACE}/${EDIT_PROJECT_INFO_BIT}` +
+        `?tokens=${encodeURIComponent(token)}&alwaysAllowAdministrators=true&api-version=7.1`;
+
+      const response = await withTimeout(
+        fetch(url, { headers: { Authorization: `Bearer ${await SDK.getAccessToken()}` } }),
+        SERVICE_TIMEOUT_MS,
+        'hasPermissions'
+      );
+      if (!response.ok) {
+        console.warn(`Administrator check returned ${response.status}; treating as not an administrator`);
+        return false;
+      }
+
+      const body = await response.json();
+      return Array.isArray(body?.value) && body.value[0] === true;
+    } catch (error) {
+      console.warn('Administrator check failed; treating as not an administrator:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Prefix of a work item's web URL in this project — append an id. Lets the
+   * hub, which has no work item form, send people to one: deleting from the
+   * form's Time Sheet tab keeps Completed and Remaining Work in step.
+   */
+  async getWorkItemUrlPrefix(): Promise<string | null> {
+    if (!this.projectName) return null;
+    try {
+      const root = await this.resolveRootPath(WorkItemTrackingRestClient.RESOURCE_AREA_ID);
+      return `${root}${encodeURIComponent(this.projectName)}/_workitems/edit/`;
+    } catch (error) {
+      console.warn('Work item URL unavailable:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Ids of this project's work items currently in the recycle bin — the one
+   * way to tell a deleted work item from one the user just can't read.
+   * Resolves to null when the lookup fails, so callers treat nothing as
+   * proven deleted rather than everything.
+   */
+  async getDeletedWorkItemIds(): Promise<Set<number> | null> {
+    if (!this.client) return null;
+
+    try {
+      const deleted = await withTimeout(
+        this.client.getDeletedWorkItemShallowReferences(this.projectId),
+        SERVICE_TIMEOUT_MS,
+        'getDeletedWorkItemShallowReferences'
+      );
+      return new Set(deleted.map(ref => ref.id));
+    } catch (error) {
+      console.warn('Recycle bin lookup failed:', error);
       return null;
     }
   }
@@ -317,9 +451,11 @@ export class WorkItemMetadataService {
    * Resolves metadata for the given work item ids, including their nearest
    * Feature or Epic ancestor. Ids the user cannot read are simply absent from
    * the returned map — callers must handle misses rather than assume a hit.
+   * Invalid ids are dropped before any request: one in a batch fails the
+   * whole batch, which would cost every other work item in it its title.
    */
   async getMetadata(ids: number[]): Promise<Map<number, WorkItemMeta>> {
-    const wanted = Array.from(new Set(ids));
+    const wanted = Array.from(new Set(ids)).filter(isValidWorkItemId);
     const missing = wanted.filter(id => !this.cache.has(id) && !this.inaccessible.has(id));
 
     this.lastError = null;

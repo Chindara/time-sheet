@@ -13,6 +13,8 @@ import {
 interface TimeEntryListProps {
   entries: TimeEntry[];
   currentUserId: string;
+  /** Project Administrators may delete any entry; everyone may edit their own */
+  canDelete: boolean;
   onEdit: (entry: TimeEntry) => void;
   onDelete: (entry: TimeEntry) => Promise<void>;
 }
@@ -20,6 +22,7 @@ interface TimeEntryListProps {
 export const TimeEntryList: React.FC<TimeEntryListProps> = ({
   entries,
   currentUserId,
+  canDelete,
   onEdit,
   onDelete,
 }) => {
@@ -150,28 +153,32 @@ export const TimeEntryList: React.FC<TimeEntryListProps> = ({
                     )}
                   </div>
 
-                  {isOwner && (
+                  {(isOwner || canDelete) && (
                     <div className="flex gap-1">
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7"
-                        title="Edit"
-                        aria-label="Edit time entry"
-                        onClick={() => onEdit(entry)}
-                      >
-                        <Edit className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7"
-                        title="Delete"
-                        aria-label="Delete time entry"
-                        onClick={() => handleDeleteClick(entry)}
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
+                      {isOwner && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7"
+                          title="Edit"
+                          aria-label="Edit time entry"
+                          onClick={() => onEdit(entry)}
+                        >
+                          <Edit className="h-4 w-4" />
+                        </Button>
+                      )}
+                      {canDelete && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7"
+                          title="Delete"
+                          aria-label="Delete time entry"
+                          onClick={() => handleDeleteClick(entry)}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -190,6 +197,11 @@ export const TimeEntryList: React.FC<TimeEntryListProps> = ({
                 Are you sure you want to delete this time entry?
               </p>
               <div className="bg-muted p-3 rounded-md mb-6 space-y-1 text-sm">
+                {deleteDialogEntry.userId !== currentUserId && (
+                  <div>
+                    <strong>Logged by:</strong> {deleteDialogEntry.userDisplayName}
+                  </div>
+                )}
                 <div>
                   <strong>Date:</strong>{" "}
                   {formatDateForDisplay(deleteDialogEntry.date)}

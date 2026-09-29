@@ -3,9 +3,9 @@ import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { AlertCircle, CalendarRange, RefreshCw } from "lucide-react";
 import { TimeEntry } from "../../models/TimeEntry";
-import { WorkItemMeta } from "../../services/WorkItemMetadataService";
+import { TeamIteration, WorkItemMeta } from "../../services/WorkItemMetadataService";
 import { exportService } from "../../services/ExportService";
-import { formatDateToISO, getDateRange } from "../../utils/dateUtils";
+import { formatDateToISO } from "../../utils/dateUtils";
 import { hoursByUser } from "../../utils/aggregate";
 import {
   buildBreakdown,
@@ -15,17 +15,16 @@ import {
 } from "../../utils/breakdown";
 import { ACTIVITY_ORDER } from "../../utils/activityColors";
 import { buildContributorColors, contributorColor } from "../../utils/contributorColors";
-import {
-  ProjectFilters,
-  ProjectFiltersState,
-  RANGE_PRESET_LABELS,
-} from "./ProjectFilters";
+import { ProjectFilters, ProjectFiltersState } from "./ProjectFilters";
 import { ProjectKpis } from "./ProjectKpis";
 import { BreakdownTable } from "./BreakdownTable";
 import { ContributorBars, ContributorTotal } from "./ContributorBars";
 import { DailyHoursChart, DailyPoint, DailySeries } from "./DailyHoursChart";
 import { ActivityDonutChart } from "../TimesheetReport/ActivityDonutChart";
 import { ReportsPanel, ReportDefinition } from "./ReportsPanel";
+import { OrphanCleanup, OrphanCleanupResult } from "./OrphanCleanup";
+import { EntriesTable } from "./EntriesTable";
+import { OrphanReport } from "../../utils/orphans";
 
 const CLOSED_STATES = ["Closed", "Done", "Completed", "Resolved", "Removed"];
 
@@ -58,12 +57,9 @@ function defaultFilters(): ProjectFiltersState {
   return {
     // All time by default: the report is a project overview, and anything
     // narrower makes a project with historical entries look empty on first open
-    preset: "all-time",
-    startDate: "",
-    endDate: "",
     userIds: [],
     activityTypes: [],
-    iterationPath: "",
+    iterationPaths: [],
   };
 }
 
@@ -84,25 +80,27 @@ export interface ProjectTimesheetViewProps {
   error?: string;
   /** Cross-project reports offered from the Reports panel */
   reports?: ReportDefinition[];
-  /** The current sprint's iteration path, for defaulting the Iteration filter */
-  currentIterationPath?: string | null;
+  /** The team's scheduled sprints; selecting one filters the report to its dates */
+  iterations?: TeamIteration[];
+  /** The user's entries whose work item is gone, offered for cleanup */
+  orphans?: OrphanReport | null;
+  /** Project Administrators may delete orphaned entries */
+  canDeleteEntries?: boolean;
+  onCleanupOrphans?: () => Promise<OrphanCleanupResult>;
+  /** Deletes one orphaned entry; offered to administrators only */
+  onDeleteOrphan?: (entry: TimeEntry) => Promise<void>;
+  /** Web URL of a work item, for links out of the hub */
+  workItemUrl?: (id: number) => string;
   onRefresh: () => void;
   onRetry: () => void;
 }
 
-/**
- * Whether an iteration option is the same iteration the Work API reported as
- * current. Not always a plain equality check: `System.IterationPath` (what
- * options are built from) always includes the project name as its root
- * segment, but it isn't certain from documentation alone whether the Work
- * API's `path` does too — so a path ending the other on a `\` boundary counts
- * as the same iteration as well.
- */
-function isCurrentIteration(optionPath: string, currentPath: string): boolean {
-  if (optionPath === currentPath) return true;
-  return (
-    optionPath.endsWith(`\\${currentPath}`) || currentPath.endsWith(`\\${optionPath}`)
-  );
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "2026-09-21" → "21 Sep", read from the string so no timezone can shift it */
+function formatShortDate(isoDate: string): string {
+  const [, month, day] = isoDate.split("-").map(Number);
+  return `${day} ${SHORT_MONTHS[month - 1]}`;
 }
 
 /**
@@ -122,7 +120,12 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
   endpointFailed = false,
   error = "",
   reports = [],
-  currentIterationPath = null,
+  iterations = [],
+  orphans = null,
+  canDeleteEntries = false,
+  onDeleteOrphan,
+  workItemUrl,
+  onCleanupOrphans,
   onRefresh,
   onRetry,
 }) => {
@@ -131,41 +134,64 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
   const today = formatDateToISO(new Date());
 
   /**
-   * The range actually applied, resolved from the preset. "All time" spans the
-   * first to the last entry in this project, so working-day maths stays
-   * meaningful.
+   * A selected iteration is a date window, not a work item attribute: it
+   * filters by the day each entry was logged for, so time logged during the
+   * sprint counts toward it whichever sprint its work item sits in now.
+   * Iterations arrive sorted by start date, so this stays in calendar order.
+   */
+  const selectedIterations = useMemo(
+    () => iterations.filter((it) => filters.iterationPaths.includes(it.path)),
+    [iterations, filters.iterationPaths],
+  );
+
+  const orphanEntryIds = useMemo(
+    () => new Set(orphans?.entries.map((e) => e.id) ?? []),
+    [orphans],
+  );
+
+  /**
+   * The range actually applied: first start to last finish of the selected
+   * iterations, or else all time — the first to the last entry in this
+   * project, so working-day maths stays meaningful.
    */
   const range = useMemo(() => {
-    if (filters.preset === "custom") {
-      return { start: filters.startDate, end: filters.endDate };
-    }
-
-    if (filters.preset === "all-time") {
-      const dates = projectEntries.map((e) => e.date).sort();
+    if (selectedIterations.length > 0) {
       return {
-        start: dates[0] ?? today,
-        end: dates[dates.length - 1] ?? today,
+        start: selectedIterations[0].startDate,
+        end: selectedIterations.reduce(
+          (end, it) => (it.finishDate > end ? it.finishDate : end),
+          selectedIterations[0].finishDate,
+        ),
       };
     }
 
-    const { startDate, endDate } = getDateRange(filters.preset);
-    return { start: formatDateToISO(startDate), end: formatDateToISO(endDate) };
-  }, [filters.preset, filters.startDate, filters.endDate, projectEntries, today]);
+    const dates = projectEntries.map((e) => e.date).sort();
+    return {
+      start: dates[0] ?? today,
+      end: dates[dates.length - 1] ?? today,
+    };
+  }, [selectedIterations, projectEntries, today]);
 
-  const rangeError =
-    range.start && range.end && range.end < range.start
-      ? "End date must be on or after the start date."
-      : "";
-
+  // Several sprints need not be adjacent, so match each window, not the span
   const rangedEntries = useMemo(
     () =>
-      rangeError
-        ? []
+      selectedIterations.length > 0
+        ? projectEntries.filter((entry) =>
+            selectedIterations.some(
+              (it) => entry.date >= it.startDate && entry.date <= it.finishDate,
+            ),
+          )
         : projectEntries.filter(
             (entry) => entry.date >= range.start && entry.date <= range.end,
           ),
-    [projectEntries, range.start, range.end, rangeError],
+    [projectEntries, selectedIterations, range.start, range.end],
   );
+
+  /** How the selected iterations read in a subtitle or message */
+  const iterationSummary =
+    selectedIterations.length === 1
+      ? selectedIterations[0].name
+      : `${selectedIterations.length} iterations`;
 
   const outOfRangeCount = projectEntries.length - rangedEntries.length;
 
@@ -182,23 +208,9 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
         ) {
           return false;
         }
-        if (filters.iterationPath !== "") {
-          if (
-            metadata.get(entry.workItemId)?.iterationPath !==
-            filters.iterationPath
-          ) {
-            return false;
-          }
-        }
         return true;
       }),
-    [
-      rangedEntries,
-      metadata,
-      filters.userIds,
-      filters.activityTypes,
-      filters.iterationPath,
-    ],
+    [rangedEntries, filters.userIds, filters.activityTypes],
   );
 
   const summary = useMemo(
@@ -207,8 +219,8 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
   );
 
   const rows = useMemo(
-    () => buildBreakdown(filteredEntries, metadata, BREAKDOWN_GROUP_BY),
-    [filteredEntries, metadata],
+    () => buildBreakdown(filteredEntries, metadata, BREAKDOWN_GROUP_BY, orphanEntryIds),
+    [filteredEntries, metadata, orphanEntryIds],
   );
 
   const closedWorkItems = useMemo(() => {
@@ -317,55 +329,37 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
   }, [projectEntries]);
 
   /**
-   * Iterations that time was actually logged against, labelled by the part of
-   * the path below the project — the project prefix is on every iteration in a
-   * report already scoped to one project, so it is noise in a 190px dropdown.
+   * The team's sprints, labelled with their dates — the dates are what the
+   * filter applies, so they are shown rather than left to be guessed.
    */
-  const iterationOptions = useMemo(() => {
-    const paths = new Set<string>();
-    projectEntries.forEach((entry) => {
-      const path = metadata.get(entry.workItemId)?.iterationPath;
-      if (path) paths.add(path);
-    });
-
-    return Array.from(paths)
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-      .map((path) => {
-        const trimmed = path.split("\\").slice(1).join(" › ");
-        return { value: path, label: trimmed || path };
-      });
-  }, [projectEntries, metadata]);
+  const iterationOptions = useMemo(
+    () =>
+      iterations.map((it) => ({
+        value: it.path,
+        label: `${it.name} · ${formatShortDate(it.startDate)} – ${formatShortDate(it.finishDate)}`,
+      })),
+    [iterations],
+  );
 
   /**
-   * Pre-selects the current sprint, once, the first time it resolves to an
-   * option that actually exists — never before that (nothing to select yet)
-   * and never again after (so clearing the filter back to "All iterations"
-   * sticks, rather than being fought on the next render).
+   * Pre-selects the current sprint, once, the first time the team's sprints
+   * arrive — and never again after, so clearing the filter back to "All
+   * iterations" sticks rather than being fought on the next render.
    */
   const appliedDefaultIterationRef = useRef(false);
   useEffect(() => {
-    if (appliedDefaultIterationRef.current || !currentIterationPath) return;
+    if (appliedDefaultIterationRef.current) return;
 
-    const match = iterationOptions.find((option) =>
-      isCurrentIteration(option.value, currentIterationPath),
-    );
-    if (!match) return;
+    const current = iterations.find((it) => it.isCurrent);
+    if (!current) return;
 
     appliedDefaultIterationRef.current = true;
-    setFilters((f) => (f.iterationPath === "" ? { ...f, iterationPath: match.value } : f));
-  }, [currentIterationPath, iterationOptions]);
+    setFilters((f) =>
+      f.iterationPaths.length === 0 ? { ...f, iterationPaths: [current.path] } : f,
+    );
+  }, [iterations]);
 
-  /** Switching to a custom range seeds the inputs from the range in view */
-  const handleFiltersChange = (next: ProjectFiltersState) => {
-    if (next.preset === "custom" && filters.preset !== "custom") {
-      setFilters({ ...next, startDate: range.start, endDate: range.end });
-      return;
-    }
-    setFilters(next);
-  };
-
-  const showAllTime = () =>
-    setFilters((f) => ({ ...f, preset: "all-time", startDate: "", endDate: "" }));
+  const showAllTime = () => setFilters((f) => ({ ...f, iterationPaths: [] }));
 
   const handleExport = () => {
     const safeProject = (projectName || "project").replace(/[^\w-]+/g, "-");
@@ -384,18 +378,17 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
         userNames: new Map(
           filteredEntries.map((e) => [e.userId, e.userDisplayName]),
         ),
+        orphanEntryIds,
       },
     );
   };
 
   const rangeSubtitle =
-    filters.preset === "all-time"
-      ? projectEntries.length === 0
-        ? "no entries yet"
-        : `all time · ${range.start} to ${range.end}`
-      : filters.preset === "custom"
-        ? `${range.start} to ${range.end}`
-        : `${RANGE_PRESET_LABELS[filters.preset]} · ${range.start} to ${range.end}`;
+    selectedIterations.length > 0
+    ? `${iterationSummary} · ${range.start} to ${range.end}`
+    : projectEntries.length === 0
+      ? "no entries yet"
+      : `all time · ${range.start} to ${range.end}`;
 
   return (
     <div className="min-h-screen bg-background">
@@ -432,11 +425,10 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
 
         <ProjectFilters
           filters={filters}
-          onChange={handleFiltersChange}
+          onChange={setFilters}
           contributorOptions={contributorOptions}
           activityOptions={activityOptions}
           iterationOptions={iterationOptions}
-          rangeError={rangeError}
         />
 
         {/* A failed lookup is not a permissions problem — say so, because the
@@ -469,6 +461,14 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
               cannot be attributed to {projectName || "this project"}.
             </AlertDescription>
           </Alert>
+        )}
+
+        {orphans && onCleanupOrphans && (
+          <OrphanCleanup
+            orphans={orphans}
+            canDelete={canDeleteEntries}
+            onCleanup={onCleanupOrphans}
+          />
         )}
 
         {/* An empty range is a filter problem, not an empty project — say which */}
@@ -508,15 +508,11 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
                   No time entries match the current filters
                 </p>
                 <p className="mx-auto mt-1 max-w-md text-sm text-muted-foreground">
-                  {outOfRangeCount > 0
-                    ? `${outOfRangeCount} ${outOfRangeCount === 1 ? "entry falls" : "entries fall"} outside ${
-                        filters.preset === "custom"
-                          ? "this date range"
-                          : `"${RANGE_PRESET_LABELS[filters.preset]}"`
-                      }.`
-                    : "Try clearing the contributor, activity or iteration filters."}
+                  {selectedIterations.length > 0 && outOfRangeCount > 0
+                    ? `${outOfRangeCount} ${outOfRangeCount === 1 ? "entry falls" : "entries fall"} outside ${iterationSummary} (${range.start} to ${range.end}).`
+                    : "Try clearing the contributor or activity filters."}
                 </p>
-                {outOfRangeCount > 0 && filters.preset !== "all-time" && (
+                {selectedIterations.length > 0 && outOfRangeCount > 0 && (
                   <Button className="mt-4" onClick={showAllTime}>
                     Show all time
                   </Button>
@@ -548,6 +544,7 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
                     totalWorkItems={summary.workItems}
                     totalClosedWorkItems={closedWorkItems}
                     metadataFailed={metadataError !== null}
+                    workItemUrl={workItemUrl}
                   />
                 </Panel>
 
@@ -573,6 +570,22 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
                 </Panel>
               </div>
             </div>
+
+            {canDeleteEntries && onDeleteOrphan && (
+              <Panel
+                title="All entries"
+                subtitle={`${filteredEntries.length} entr${filteredEntries.length === 1 ? "y" : "ies"} · administrators only`}
+                bodyClassName=""
+              >
+                <EntriesTable
+                  entries={filteredEntries}
+                  metadata={metadata}
+                  orphanEntryIds={orphanEntryIds}
+                  onDeleteOrphan={onDeleteOrphan}
+                  workItemUrl={workItemUrl}
+                />
+              </Panel>
+            )}
           </>
         )}
       </div>

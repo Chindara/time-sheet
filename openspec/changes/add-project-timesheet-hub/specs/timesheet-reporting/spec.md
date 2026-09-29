@@ -152,7 +152,7 @@ The project time sheet report SHALL export the currently filtered data set to CS
 
 #### Scenario: Export columns
 - **WHEN** exporting from the project report
-- **THEN** the CSV SHALL include Work Item ID, Work Item Title, Feature, User Name, Date, Start Time, End Time, Hours, Activity Type, Description, Created At and Updated At
+- **THEN** the CSV SHALL include Work Item ID, Feature, Work Item Title, User Name, Date, Start Time, End Time, Hours, Activity Type, Description, Created At and Updated At
 
 #### Scenario: Export summary block
 - **WHEN** exporting from the project report

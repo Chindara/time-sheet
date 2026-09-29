@@ -24,6 +24,8 @@ const TimeSheetTab: React.FC = () => {
   const [workItemId, setWorkItemId] = useState<number | null>(null);
   const [entries, setEntries] = useState<TimeEntry[]>([]);
   const [currentUserId, setCurrentUserId] = useState<string>("");
+  /** Project Administrators may delete anyone's entries; false until confirmed */
+  const [canDelete, setCanDelete] = useState(false);
 
   useEffect(() => {
     initialize();
@@ -44,6 +46,10 @@ const TimeSheetTab: React.FC = () => {
       // of it, so a failure here must not take down the whole tab.
       try {
         await workItemMetadataService.initialize();
+        dataService.setDeletePermission(() =>
+          workItemMetadataService.isProjectAdministrator(),
+        );
+        workItemMetadataService.isProjectAdministrator().then(setCanDelete);
         dataService.setProjectContext({
           id: workItemMetadataService.getProjectId(),
           name: workItemMetadataService.getProjectName(),
@@ -161,6 +167,7 @@ const TimeSheetTab: React.FC = () => {
       workItemId={workItemId!}
       entries={entries}
       currentUserId={currentUserId}
+      canDelete={canDelete}
       syncWarning={syncWarning}
       stateTransitionWarning={stateTransitionWarning}
       onDismissSyncWarning={() => setSyncWarning(false)}

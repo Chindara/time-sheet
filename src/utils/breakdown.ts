@@ -47,6 +47,8 @@ export interface BreakdownRow {
   restricted: boolean;
   /** Catch-all row for work items with no Feature or Epic ancestor */
   unparented: boolean;
+  /** Entries whose work item has been deleted (see findOrphans) */
+  deleted?: boolean;
 }
 
 export interface ProjectSummary {
@@ -73,6 +75,7 @@ const CLOSED_STATES = ['Closed', 'Done', 'Completed', 'Resolved', 'Removed'];
 
 const RESTRICTED_KEY = 'restricted';
 const UNPARENTED_KEY = 'unparented';
+const DELETED_KEY = 'deleted';
 
 interface Bucket {
   key: string;
@@ -82,6 +85,7 @@ interface Bucket {
   entries: TimeEntry[];
   restricted: boolean;
   unparented: boolean;
+  deleted?: boolean;
 }
 
 /**
@@ -91,7 +95,9 @@ interface Bucket {
 export function buildBreakdown(
   entries: TimeEntry[],
   metadata: Map<number, WorkItemMeta>,
-  groupBy: GroupBy
+  groupBy: GroupBy,
+  /** Ids of entries proven orphaned, grouped apart rather than as restricted */
+  orphanEntryIds: Set<string> = new Set()
 ): BreakdownRow[] {
   const buckets = new Map<string, Bucket>();
 
@@ -106,6 +112,14 @@ export function buildBreakdown(
 
   for (const entry of entries) {
     const meta = metadata.get(entry.workItemId);
+
+    if ((groupBy === 'feature' || groupBy === 'workItem') && orphanEntryIds.has(entry.id)) {
+      push(
+        { key: DELETED_KEY, label: 'Deleted work items', restricted: false, unparented: false, deleted: true },
+        entry
+      );
+      continue;
+    }
 
     switch (groupBy) {
       case 'feature': {
@@ -181,7 +195,8 @@ export function buildBreakdown(
   const rows = Array.from(buckets.values()).map(bucket => toRow(bucket, total, metadata));
 
   return rows.sort((a, b) => {
-    const rank = (row: BreakdownRow) => (row.restricted ? 2 : row.unparented ? 1 : 0);
+    const rank = (row: BreakdownRow) =>
+      row.deleted ? 3 : row.restricted ? 2 : row.unparented ? 1 : 0;
     return rank(a) - rank(b) || b.hours - a.hours || a.label.localeCompare(b.label);
   });
 }
@@ -219,7 +234,8 @@ function toRow(
     closedWorkItems,
     activityMix: bucket.restricted ? [] : activityMix(bucket.entries),
     restricted: bucket.restricted,
-    unparented: bucket.unparented
+    unparented: bucket.unparented,
+    deleted: bucket.deleted ?? false
   };
 }
 

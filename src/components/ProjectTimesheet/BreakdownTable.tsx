@@ -1,5 +1,5 @@
 import React from "react";
-import { AlertCircle, Lock } from "lucide-react";
+import { AlertCircle, Lock, Trash2 } from "lucide-react";
 import { BreakdownRow, GroupBy, GROUP_BY_COLUMN } from "../../utils/breakdown";
 import { activityColor } from "../../utils/activityColors";
 import { ACCENT_COLOR } from "../../utils/palette";
@@ -94,7 +94,9 @@ export const BreakdownTable: React.FC<BreakdownTableProps> = ({
             <tr key={row.key} className="border-b hover:bg-muted/20">
               <td className="px-3 py-2.5">
                 <div className="flex min-w-0 items-center gap-2">
-                  {row.restricted ? (
+                  {row.deleted ? (
+                    <Trash2 className="h-3 w-3 shrink-0 text-destructive" />
+                  ) : row.restricted ? (
                     metadataFailed ? (
                       <AlertCircle className="h-3 w-3 shrink-0 text-muted-foreground" />
                     ) : (
@@ -132,6 +134,11 @@ export const BreakdownTable: React.FC<BreakdownTableProps> = ({
                         {row.itemType}
                       </span>
                     )}
+                  {row.deleted && (
+                    <span className="shrink-0 rounded border border-destructive/50 px-1.5 text-xs text-destructive">
+                      Orphaned
+                    </span>
+                  )}
                   {row.restricted && (
                     <span className="shrink-0 text-xs text-muted-foreground">
                       {metadataFailed
@@ -143,7 +150,7 @@ export const BreakdownTable: React.FC<BreakdownTableProps> = ({
               </td>
 
               <td className="px-3 py-2.5 text-xs tabular-nums text-muted-foreground">
-                {withCounts && !row.restricted
+                {withCounts && !row.restricted && !row.deleted
                   ? `${row.closedWorkItems} of ${row.workItems} closed`
                   : `${row.workItems} work item${row.workItems === 1 ? "" : "s"}`}
               </td>

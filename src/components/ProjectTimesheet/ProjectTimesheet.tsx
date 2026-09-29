@@ -6,6 +6,7 @@ import { TimeEntry } from "../../models/TimeEntry";
 import { dataService } from "../../services/DataService";
 import { exportService } from "../../services/ExportService";
 import {
+  TeamIteration,
   WorkItemMeta,
   workItemMetadataService,
 } from "../../services/WorkItemMetadataService";
@@ -15,6 +16,8 @@ import {
   partitionByProject,
 } from "../../utils/projectScope";
 import { formatDateToISO, getMonthRange } from "../../utils/dateUtils";
+import { findOrphans, isValidWorkItemId } from "../../utils/orphans";
+import { OrphanCleanupResult } from "./OrphanCleanup";
 import { ReportDefinition, ReportRunResult } from "./ReportsPanel";
 import { ProjectTimesheetView } from "./ProjectTimesheetView";
 
@@ -40,9 +43,15 @@ export const ProjectTimesheet: React.FC = () => {
   const [hasResolvedMetadata, setHasResolvedMetadata] = useState(false);
   const [metadataError, setMetadataError] = useState<string | null>(null);
   const [endpointFailed, setEndpointFailed] = useState(false);
-  /** Current sprint's iteration path, for defaulting the Iteration filter — a
-   *  nice-to-have that must never block or fail the load it rides alongside */
-  const [currentIterationPath, setCurrentIterationPath] = useState<string | null>(null);
+  /** The team's scheduled sprints, for the Iteration filter — a nice-to-have
+   *  that must never block or fail the load it rides alongside */
+  const [iterations, setIterations] = useState<TeamIteration[]>([]);
+  /** This project's recycle bin: undefined until checked, null if the check failed */
+  const [deletedIds, setDeletedIds] = useState<Set<number> | null | undefined>(undefined);
+  /** Project Administrators may delete entries; false until confirmed */
+  const [isAdmin, setIsAdmin] = useState(false);
+  /** Prefix of a work item's web URL, for links out of the hub */
+  const [workItemUrlPrefix, setWorkItemUrlPrefix] = useState<string | null>(null);
   /** Last startup step reached, so a timeout can name where it stalled */
   const stageRef = useRef("starting up");
   const [stage, setStage] = useState("starting up");
@@ -89,6 +98,11 @@ export const ProjectTimesheet: React.FC = () => {
 
       enterStage("resolving the current project");
       await workItemMetadataService.initialize();
+      dataService.setDeletePermission(() => workItemMetadataService.isProjectAdministrator());
+      // Fire-and-forget: only decides whether delete controls are offered;
+      // the data service re-checks before any delete
+      workItemMetadataService.isProjectAdministrator().then(setIsAdmin);
+      workItemMetadataService.getWorkItemUrlPrefix().then(setWorkItemUrlPrefix);
 
       const context = {
         id: workItemMetadataService.getProjectId(),
@@ -98,12 +112,12 @@ export const ProjectTimesheet: React.FC = () => {
       setProject(context);
       dataService.setProjectContext(context);
 
-      // Fire-and-forget: a default is nice to have, not load-bearing, so it
-      // must never hold up or fail the report it rides alongside
+      // Fire-and-forget: sprints are nice to have, not load-bearing, so they
+      // must never hold up or fail the report they ride alongside
       workItemMetadataService
-        .getCurrentIterationPath()
-        .then(setCurrentIterationPath)
-        .catch(() => setCurrentIterationPath(null));
+        .getTeamIterations()
+        .then(setIterations)
+        .catch(() => setIterations([]));
 
       enterStage("loading time entries");
       await loadEntries();
@@ -130,6 +144,7 @@ export const ProjectTimesheet: React.FC = () => {
     try {
       setError("");
       setHasResolvedMetadata(false);
+      setDeletedIds(undefined);
       setAllEntries(await dataService.getAllProjectTimeEntries());
     } catch (err) {
       console.error("Failed to load project time entries:", err);
@@ -207,6 +222,47 @@ export const ProjectTimesheet: React.FC = () => {
   const projectEntries = partition.inProject;
 
   /**
+   * Any entry without a readable work item might be orphaned, but only the
+   * recycle bin can say which — so it is consulted once attribution settles,
+   * and only when there is something unreadable to check.
+   */
+  const hasUnreadable = useMemo(
+    () =>
+      candidates.some(
+        (e) => !isValidWorkItemId(e.workItemId) || !metadata.has(e.workItemId),
+      ),
+    [candidates, metadata],
+  );
+
+  useEffect(() => {
+    if (!hasResolvedMetadata || !hasUnreadable || deletedIds !== undefined) return;
+    workItemMetadataService
+      .getDeletedWorkItemIds()
+      .then(setDeletedIds)
+      .catch(() => setDeletedIds(null));
+  }, [hasResolvedMetadata, hasUnreadable, deletedIds]);
+
+  const orphans = useMemo(() => {
+    if (!hasUnreadable || deletedIds === undefined) return null;
+    return findOrphans(candidates, metadata, deletedIds);
+  }, [candidates, metadata, deletedIds, hasUnreadable]);
+
+  /**
+   * Deleted entries are dropped from memory rather than reloading everything,
+   * which would unmount the report — and the cleanup's own result — behind
+   * the loading screen.
+   */
+  const cleanupOrphans = async (): Promise<OrphanCleanupResult> => {
+    if (!orphans) return { deleted: 0, failed: 0 };
+    const { deletedIds: removed, failed } = await dataService.deleteOrphanedEntries(
+      orphans.entries.map((e) => e.id),
+    );
+    const gone = new Set(removed);
+    setAllEntries((entries) => entries.filter((e) => !gone.has(e.id)));
+    return { deleted: removed.length, failed };
+  };
+
+  /**
    * Monthly Summary: total hours per project and user for a chosen month,
    * across every project the current user can access — not just this one.
    * Runs against `allEntries` rather than `projectEntries`, and resolves
@@ -239,6 +295,19 @@ export const ProjectTimesheet: React.FC = () => {
     exportService.exportMonthlySummary(rows, `monthly-summary_${start.slice(0, 7)}.csv`);
 
     return { status: "exported", excludedCount: unattributedCount };
+  };
+
+  /**
+   * Deletes one orphaned entry from the entries table. Live entries are not
+   * deleted here — the table links to their work item instead, whose Time
+   * Sheet tab keeps Completed and Remaining Work in step.
+   */
+  const deleteOrphan = async (entry: TimeEntry) => {
+    const { deletedIds: removed } = await dataService.deleteOrphanedEntries([entry.id]);
+    if (removed.length === 0) {
+      throw new Error("Could not delete the entry. Please try again.");
+    }
+    setAllEntries((entries) => entries.filter((e) => e.id !== entry.id));
   };
 
   const reports: ReportDefinition[] = [
@@ -283,7 +352,14 @@ export const ProjectTimesheet: React.FC = () => {
       endpointFailed={endpointFailed}
       error={error}
       reports={reports}
-      currentIterationPath={currentIterationPath}
+      iterations={iterations}
+      orphans={orphans}
+      canDeleteEntries={isAdmin}
+      onDeleteOrphan={deleteOrphan}
+      workItemUrl={
+        workItemUrlPrefix ? (id: number) => `${workItemUrlPrefix}${id}` : undefined
+      }
+      onCleanupOrphans={cleanupOrphans}
       onRefresh={loadEntries}
       onRetry={initialize}
     />

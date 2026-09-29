@@ -5,8 +5,8 @@ import { MonthlySummaryRow } from '../utils/projectScope';
 /** Column order for every time entry export */
 const HEADERS = [
   'Work Item ID',
-  'Work Item Title',
   'Feature',
+  'Work Item Title',
   'User Name',
   'Date',
   'Start Time',
@@ -30,6 +30,8 @@ export interface ExportContext {
   contributorHours?: Map<string, number>;
   /** User id to display name, for the summary block */
   userNames?: Map<string, string>;
+  /** Ids of entries whose work item is gone, marked in the title column */
+  orphanEntryIds?: Set<string>;
 }
 
 /**
@@ -41,7 +43,7 @@ export class ExportService {
    * enriched with work item titles and their parent feature.
    */
   exportTimeEntries(entries: TimeEntry[], filename: string, context: ExportContext = {}): void {
-    const { metadata, summary, contributorHours, userNames } = context;
+    const { metadata, summary, contributorHours, userNames, orphanEntryIds } = context;
 
     let csvContent = '';
 
@@ -73,9 +75,10 @@ export class ExportService {
     const rows = entries.map(entry => {
       const meta = metadata?.get(entry.workItemId);
       return [
-        entry.workItemId.toString(),
-        meta?.title ?? '',
+        // Orphaned entries can carry no id at all
+        entry.workItemId == null ? '' : String(entry.workItemId),
         meta?.rollupTitle ?? '',
+        meta?.title ?? (orphanEntryIds?.has(entry.id) ? 'Deleted work item (orphaned entry)' : ''),
         entry.userDisplayName,
         entry.date,
         entry.startTime ?? '',

@@ -16,8 +16,10 @@ export interface WorkItemTimesheetViewProps {
   workItemId: number;
   /** Every contributor's entries on this work item, newest first */
   entries: TimeEntry[];
-  /** Whose entries carry edit and delete controls */
+  /** Whose entries carry edit controls */
   currentUserId: string;
+  /** Project Administrators may delete any entry */
+  canDelete?: boolean;
   /** Field write-back failed on the last mutation */
   syncWarning?: boolean;
   /** State transition failed on the last mutation */
@@ -40,6 +42,7 @@ export const WorkItemTimesheetView: React.FC<WorkItemTimesheetViewProps> = ({
   workItemId,
   entries,
   currentUserId,
+  canDelete = false,
   syncWarning = false,
   stateTransitionWarning = false,
   onDismissSyncWarning,
@@ -148,6 +151,7 @@ export const WorkItemTimesheetView: React.FC<WorkItemTimesheetViewProps> = ({
             <TimeEntryList
               entries={entries}
               currentUserId={currentUserId}
+              canDelete={canDelete}
               onEdit={handleEdit}
               onDelete={onDelete}
             />

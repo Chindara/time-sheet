@@ -20,13 +20,14 @@ import {
   CreateTimeEntryInput,
   UpdateTimeEntryInput
 } from './models/TimeEntry';
-import { WorkItemMeta } from './services/WorkItemMetadataService';
+import { TeamIteration, WorkItemMeta } from './services/WorkItemMetadataService';
 import { ProjectTimesheetView } from './components/ProjectTimesheet/ProjectTimesheetView';
 import { ReportDefinition, ReportRunResult } from './components/ProjectTimesheet/ReportsPanel';
 import { WorkItemTimesheetView } from './components/WorkItemTimesheet/WorkItemTimesheetView';
 import { aggregateByProjectAndUser, attributeProjects, partitionByProject } from './utils/projectScope';
 import { formatDateToISO, getMonthRange } from './utils/dateUtils';
 import { exportService } from './services/ExportService';
+import { findOrphans } from './utils/orphans';
 import { Button } from '@/components/ui/button';
 import './styles.css';
 
@@ -106,6 +107,16 @@ function entry(
   };
 }
 
+function sprint(n: number, startDaysBack: number, finishDaysBack: number, isCurrent: boolean): TeamIteration {
+  return {
+    path: `Web Platform\\Sprint ${n}`,
+    name: `Sprint ${n}`,
+    startDate: daysAgo(startDaysBack),
+    finishDate: daysAgo(finishDaysBack),
+    isCurrent
+  };
+}
+
 const SEED_ENTRIES: TimeEntry[] = [
   entry(TAB_WORK_ITEM, 'u1', 'Priya Raman', 20, '09:00', 4.5, ActivityType.Development, 'Wizard shell, routing and the step model.'),
   entry(TAB_WORK_ITEM, 'u1', 'Priya Raman', 19, '09:15', 3.25, ActivityType.Development),
@@ -138,6 +149,18 @@ const UNATTRIBUTED: TimeEntry = {
   projectName: undefined
 };
 
+// Entries left behind by deleted work items. 8888 is in the recycle bin, so its
+// entries are proven orphans; 7001 is merely unreadable, so it must never be
+// offered for deletion; id 0 was never a work item at all.
+const RECYCLE_BIN = new Set([8888]);
+const ORPHANS: TimeEntry[] = [
+  entry(8888, 'u1', 'Priya Raman', 11, '09:00', 2, ActivityType.Development),
+  entry(8888, 'u1', 'Priya Raman', 10, '09:00', 1.5, ActivityType.Testing),
+  entry(0, 'u1', 'Priya Raman', 6, '14:00', 0.75, ActivityType.Documentation),
+  entry(8888, 'u2', 'Daniel Osei', 10, '13:00', 3, ActivityType.Development),
+  entry(7001, 'u1', 'Priya Raman', 5, '10:00', 1, ActivityType.Development)
+];
+
 const METADATA_ERROR =
   'getWorkItems (fields, 50 ids) did not respond within 12000ms';
 
@@ -158,6 +181,10 @@ const PreviewApp: React.FC = () => {
   const [entries, setEntries] = useState<TimeEntry[]>(SEED_ENTRIES);
   const [includeForeign, setIncludeForeign] = useState(true);
   const [includeUnattributed, setIncludeUnattributed] = useState(false);
+  const [includeOrphans, setIncludeOrphans] = useState(false);
+  // Stands in for WorkItemMetadataService.isProjectAdministrator()
+  const [isAdmin, setIsAdmin] = useState(true);
+  const [orphanPool, setOrphanPool] = useState<TimeEntry[]>(ORPHANS);
   const [emptyProject, setEmptyProject] = useState(false);
   const [failMetadata, setFailMetadata] = useState(false);
   const [failSync, setFailSync] = useState(false);
@@ -165,19 +192,37 @@ const PreviewApp: React.FC = () => {
   const [stateWarning, setStateWarning] = useState(false);
   const [currentSprintActive, setCurrentSprintActive] = useState(true);
 
-  // Stands in for what WorkItemMetadataService.getCurrentIterationPath()
-  // would resolve — Sprint 13 has logged entries, so it's a usable default
-  const currentIterationPath = currentSprintActive ? 'Web Platform\\Sprint 13' : null;
+  // Stands in for what WorkItemMetadataService.getTeamIterations() would
+  // resolve: two-week sprints relative to today, so the seed entries land in
+  // Sprint 12 and 13 whenever the preview runs
+  const iterations: TeamIteration[] = [
+    sprint(11, 36, 23, false),
+    sprint(12, 22, 9, false),
+    sprint(13, 8, -5, currentSprintActive)
+  ];
 
   const dataset = emptyProject
     ? []
     : [
         ...entries,
         ...(includeForeign ? [FOREIGN] : []),
-        ...(includeUnattributed ? [UNATTRIBUTED] : [])
+        ...(includeUnattributed ? [UNATTRIBUTED] : []),
+        ...(includeOrphans ? orphanPool : [])
       ];
 
   const partition = partitionByProject(dataset, metadata, PROJECT);
+
+  // Mirrors the container: only entries that could belong to this project
+  const orphans = findOrphans(
+    dataset.filter(e => !e.projectId || e.projectId === PROJECT.id),
+    metadata,
+    RECYCLE_BIN
+  );
+  const cleanupOrphans = async () => {
+    const gone = new Set(orphans.entries.map(e => e.id));
+    setOrphanPool(pool => pool.filter(e => !gone.has(e.id)));
+    return { deleted: gone.size, failed: 0 };
+  };
 
   /* Storage stands in for the data service: mutations land in memory, so the
      panel, the form and the ownership rules can be driven end to end. */
@@ -236,6 +281,7 @@ const PreviewApp: React.FC = () => {
 
   const reseed = () => {
     setEntries(SEED_ENTRIES);
+    setOrphanPool(ORPHANS);
     setSyncWarning(false);
     setStateWarning(false);
   };
@@ -300,6 +346,9 @@ const PreviewApp: React.FC = () => {
               >
                 Unattributable entry
               </Toggle>
+              <Toggle on={includeOrphans} onClick={() => setIncludeOrphans(v => !v)}>
+                Orphaned entries
+              </Toggle>
               <Toggle on={failMetadata} onClick={() => setFailMetadata(v => !v)}>
                 Work item lookup fails
               </Toggle>
@@ -317,10 +366,13 @@ const PreviewApp: React.FC = () => {
                 Field sync fails
               </Toggle>
               <span className="text-xs text-muted-foreground">
-                editing as Priya Raman — her entries carry edit and delete
+                editing as Priya Raman — her entries carry edit; admins can delete any
               </span>
             </>
           )}
+          <Toggle on={isAdmin} onClick={() => setIsAdmin(v => !v)}>
+            Project admin
+          </Toggle>
           <div className="flex-1" />
           <Button size="sm" variant="outline" onClick={reseed}>
             Reset data
@@ -337,7 +389,14 @@ const PreviewApp: React.FC = () => {
           metadataError={failMetadata ? METADATA_ERROR : null}
           endpointFailed={failMetadata}
           reports={reports}
-          currentIterationPath={currentIterationPath}
+          iterations={iterations}
+          orphans={orphans}
+          canDeleteEntries={isAdmin}
+          onDeleteOrphan={async target =>
+            setOrphanPool(pool => pool.filter(e => e.id !== target.id))
+          }
+          workItemUrl={id => `https://dev.azure.com/preview/Web%20Platform/_workitems/edit/${id}`}
+          onCleanupOrphans={cleanupOrphans}
           onRefresh={reseed}
           onRetry={() => setFailMetadata(false)}
         />
@@ -348,6 +407,7 @@ const PreviewApp: React.FC = () => {
             .filter(e => e.workItemId === TAB_WORK_ITEM)
             .sort((a, b) => b.date.localeCompare(a.date))}
           currentUserId={CURRENT_USER}
+          canDelete={isAdmin}
           syncWarning={syncWarning}
           stateTransitionWarning={stateWarning}
           onDismissSyncWarning={() => setSyncWarning(false)}

@@ -8,6 +8,7 @@ import { WorkItemService } from './WorkItemService';
 
 const COLLECTION_NAME = 'TimeEntries';
 const DOCUMENT_ID_PREFIX = 'entry-';
+const ADMIN_ONLY_MESSAGE = 'Only project administrators can delete time entries';
 
 /**
  * Work item types whose state is moved automatically when time is logged.
@@ -24,12 +25,23 @@ export class DataService {
   private currentUser: { id: string; displayName: string } | null = null;
   private workItemService: WorkItemService | null = null;
   private project: { id: string; name: string } | null = null;
+  /** Gate for every delete; denies until one is provided */
+  private canDelete: () => Promise<boolean> = async () => false;
 
   /**
    * Provides a WorkItemService instance for field write-back after time entry mutations.
    */
   setWorkItemService(service: WorkItemService): void {
     this.workItemService = service;
+  }
+
+  /**
+   * Provides the check that decides whether the current user may delete time
+   * entries — anyone's, not just their own. Deleting is reserved for Project
+   * Administrators; without a check every delete is refused.
+   */
+  setDeletePermission(check: () => Promise<boolean>): void {
+    this.canDelete = check;
   }
 
   /**
@@ -246,13 +258,11 @@ export class DataService {
     }
 
     try {
-      // Get existing entry to verify ownership
-      const existing = await this.getTimeEntryById(id);
-
-      if (existing.userId !== this.currentUser.id) {
-        throw new Error('You can only delete your own time entries');
+      if (!(await this.canDelete())) {
+        throw new Error(ADMIN_ONLY_MESSAGE);
       }
 
+      const existing = await this.getTimeEntryById(id);
       const { workItemId } = existing;
 
       // Delete with retry logic
@@ -271,11 +281,44 @@ export class DataService {
       return { syncOk, stateTransitionOk };
     } catch (error) {
       console.error('Failed to delete time entry:', error);
-      if (error instanceof Error && error.message.includes('only delete your own')) {
+      if (error instanceof Error && error.message === ADMIN_ONLY_MESSAGE) {
         throw error;
       }
       throw new Error('Failed to delete time entry. Please try again.');
     }
+  }
+
+  /**
+   * Permanently deletes entries whose work item no longer exists, whoever
+   * logged them. Unlike deleteTimeEntry this writes nothing back to the work
+   * item — there is none to write to. Callers must have proven each entry
+   * orphaned (see findOrphans). Reserved for Project Administrators.
+   */
+  async deleteOrphanedEntries(ids: string[]): Promise<{ deletedIds: string[]; failed: number }> {
+    if (!this.dataManager || !this.currentUser) {
+      throw new Error('Data service not initialized');
+    }
+
+    if (!(await this.canDelete())) {
+      throw new Error(ADMIN_ONLY_MESSAGE);
+    }
+
+    const deletedIds: string[] = [];
+    let failed = 0;
+
+    for (const id of ids) {
+      try {
+        await this.retryOperation(async () => {
+          await this.dataManager!.deleteDocument(COLLECTION_NAME, `${DOCUMENT_ID_PREFIX}${id}`);
+        });
+        deletedIds.push(id);
+      } catch (error) {
+        console.error(`Failed to delete orphaned time entry ${id}:`, error);
+        failed++;
+      }
+    }
+
+    return { deletedIds, failed };
   }
 
   /**
