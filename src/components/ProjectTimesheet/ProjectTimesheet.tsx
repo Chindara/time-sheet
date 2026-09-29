@@ -244,18 +244,20 @@ export const ProjectTimesheet: React.FC = () => {
 
   const orphans = useMemo(() => {
     if (!hasUnreadable || deletedIds === undefined) return null;
-    return findOrphans(candidates, metadata, deletedIds);
-  }, [candidates, metadata, deletedIds, hasUnreadable]);
+    const report = findOrphans(candidates, metadata, deletedIds);
+    // A failed lookup makes every work item look unreadable, so "unreadable"
+    // then says nothing about whether any of them still exist
+    return metadataError || endpointFailed ? { ...report, unverified: [] } : report;
+  }, [candidates, metadata, deletedIds, hasUnreadable, metadataError, endpointFailed]);
 
   /**
    * Deleted entries are dropped from memory rather than reloading everything,
    * which would unmount the report — and the cleanup's own result — behind
    * the loading screen.
    */
-  const cleanupOrphans = async (): Promise<OrphanCleanupResult> => {
-    if (!orphans) return { deleted: 0, failed: 0 };
+  const cleanupOrphans = async (targets: TimeEntry[]): Promise<OrphanCleanupResult> => {
     const { deletedIds: removed, failed } = await dataService.deleteOrphanedEntries(
-      orphans.entries.map((e) => e.id),
+      targets.map((e) => e.id),
     );
     const gone = new Set(removed);
     setAllEntries((entries) => entries.filter((e) => !gone.has(e.id)));
@@ -298,7 +300,7 @@ export const ProjectTimesheet: React.FC = () => {
   };
 
   /**
-   * Deletes one orphaned entry from the entries table. Live entries are not
+   * Deletes one orphaned or unverified entry from the entries table. Live entries are not
    * deleted here — the table links to their work item instead, whose Time
    * Sheet tab keeps Completed and Remaining Work in step.
    */

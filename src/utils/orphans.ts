@@ -14,15 +14,17 @@ export interface OrphanReport {
   /** Entries proven to have no work item, oldest first */
   entries: TimeEntry[];
   /**
-   * Entries whose work item can't be read but isn't in the recycle bin. Azure
-   * DevOps reports "no permission" and "permanently destroyed" identically, so
-   * these are never treated as orphaned.
+   * Entries stamped with this project whose work item can't be read and isn't
+   * in the recycle bin, oldest first. Azure DevOps reports "no permission" and
+   * "permanently destroyed" identically, so these are probably — not provably —
+   * orphaned: an administrator may delete them only after checking.
    */
-  unverifiedCount: number;
+  unverified: TimeEntry[];
 }
 
 /**
- * Finds entries whose work item provably no longer exists.
+ * Finds entries whose work item provably no longer exists, and those that
+ * merely might not.
  *
  * Time entries live in extension storage, not on the work item, so deleting a
  * work item leaves its entries behind. An unreadable work item is not proof of
@@ -38,7 +40,7 @@ export function findOrphans(
   deletedIds: Set<number> | null
 ): OrphanReport {
   const orphans: TimeEntry[] = [];
-  let unverifiedCount = 0;
+  const unverified: TimeEntry[] = [];
 
   for (const entry of entries) {
     const invalid = !isValidWorkItemId(entry.workItemId);
@@ -46,11 +48,13 @@ export function findOrphans(
 
     if (invalid || deletedIds?.has(entry.workItemId)) {
       orphans.push(entry);
-    } else {
-      unverifiedCount++;
+    } else if (entry.projectId || entry.projectName) {
+      // Only a project stamp ties an unreadable entry to this project; an
+      // unstamped one could be another project's, and is never offered
+      unverified.push(entry);
     }
   }
 
-  orphans.sort((a, b) => a.date.localeCompare(b.date));
-  return { entries: orphans, unverifiedCount };
+  const byDate = (a: TimeEntry, b: TimeEntry) => a.date.localeCompare(b.date);
+  return { entries: orphans.sort(byDate), unverified: unverified.sort(byDate) };
 }

@@ -86,8 +86,8 @@ export interface ProjectTimesheetViewProps {
   orphans?: OrphanReport | null;
   /** Project Administrators may delete orphaned entries */
   canDeleteEntries?: boolean;
-  onCleanupOrphans?: () => Promise<OrphanCleanupResult>;
-  /** Deletes one orphaned entry; offered to administrators only */
+  onCleanupOrphans?: (entries: TimeEntry[]) => Promise<OrphanCleanupResult>;
+  /** Deletes one orphaned or unverified entry; offered to administrators only */
   onDeleteOrphan?: (entry: TimeEntry) => Promise<void>;
   /** Web URL of a work item, for links out of the hub */
   workItemUrl?: (id: number) => string;
@@ -146,6 +146,10 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
 
   const orphanEntryIds = useMemo(
     () => new Set(orphans?.entries.map((e) => e.id) ?? []),
+    [orphans],
+  );
+  const unverifiedEntryIds = useMemo(
+    () => new Set(orphans?.unverified.map((e) => e.id) ?? []),
     [orphans],
   );
 
@@ -545,6 +549,7 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
                     totalClosedWorkItems={closedWorkItems}
                     metadataFailed={metadataError !== null}
                     workItemUrl={workItemUrl}
+                    adminView={canDeleteEntries}
                   />
                 </Panel>
 
@@ -581,6 +586,7 @@ export const ProjectTimesheetView: React.FC<ProjectTimesheetViewProps> = ({
                   entries={filteredEntries}
                   metadata={metadata}
                   orphanEntryIds={orphanEntryIds}
+                  unverifiedEntryIds={unverifiedEntryIds}
                   onDeleteOrphan={onDeleteOrphan}
                   workItemUrl={workItemUrl}
                 />

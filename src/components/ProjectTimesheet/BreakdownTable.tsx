@@ -21,6 +21,11 @@ interface BreakdownTableProps {
   metadataFailed?: boolean;
   /** Work item ids are rendered as links into Boards when a base URL is known */
   workItemUrl?: (id: number) => string;
+  /**
+   * Administrators can read every work item, so a restricted row for them is
+   * almost always work items destroyed past the recycle bin — say so.
+   */
+  adminView?: boolean;
 }
 
 /** Whether the grouping produces rows that map to a work item */
@@ -61,6 +66,7 @@ export const BreakdownTable: React.FC<BreakdownTableProps> = ({
   totalClosedWorkItems,
   metadataFailed = false,
   workItemUrl,
+  adminView = false,
 }) => {
   const total = rows.reduce((sum, row) => sum + row.hours, 0);
   const withCounts = showsWorkItemCounts(groupBy);
@@ -125,7 +131,11 @@ export const BreakdownTable: React.FC<BreakdownTableProps> = ({
                       )}
                     </span>
                   )}
-                  <span className="truncate font-medium">{row.label}</span>
+                  <span className="truncate font-medium">
+                    {row.restricted && adminView && !metadataFailed
+                      ? "Unreadable work items"
+                      : row.label}
+                  </span>
                   {/* Only worth saying when it is not what the column claims */}
                   {groupBy === "feature" &&
                     row.itemType &&
@@ -143,7 +153,9 @@ export const BreakdownTable: React.FC<BreakdownTableProps> = ({
                     <span className="shrink-0 text-xs text-muted-foreground">
                       {metadataFailed
                         ? "(details unavailable — see error above)"
-                        : "(no read access)"}
+                        : adminView
+                          ? "(probably permanently deleted — see All entries)"
+                          : "(no read access)"}
                     </span>
                   )}
                 </div>

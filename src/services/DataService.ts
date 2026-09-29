@@ -291,8 +291,9 @@ export class DataService {
   /**
    * Permanently deletes entries whose work item no longer exists, whoever
    * logged them. Unlike deleteTimeEntry this writes nothing back to the work
-   * item — there is none to write to. Callers must have proven each entry
-   * orphaned (see findOrphans). Reserved for Project Administrators.
+   * item — there is none to write to. Callers pass only entries findOrphans
+   * returned: proven orphans, or unverified ones an administrator has checked.
+   * Reserved for Project Administrators.
    */
   async deleteOrphanedEntries(ids: string[]): Promise<{ deletedIds: string[]; failed: number }> {
     if (!this.dataManager || !this.currentUser) {

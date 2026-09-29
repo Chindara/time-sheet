@@ -218,8 +218,8 @@ const PreviewApp: React.FC = () => {
     metadata,
     RECYCLE_BIN
   );
-  const cleanupOrphans = async () => {
-    const gone = new Set(orphans.entries.map(e => e.id));
+  const cleanupOrphans = async (targets: TimeEntry[]) => {
+    const gone = new Set(targets.map(e => e.id));
     setOrphanPool(pool => pool.filter(e => !gone.has(e.id)));
     return { deleted: gone.size, failed: 0 };
   };

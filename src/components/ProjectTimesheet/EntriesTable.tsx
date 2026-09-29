@@ -14,7 +14,9 @@ interface EntriesTableProps {
   metadata: Map<number, WorkItemMeta>;
   /** Entries whose work item is gone (see findOrphans) */
   orphanEntryIds: Set<string>;
-  /** Deletes an orphaned entry; rejects with a message the row shows */
+  /** Entries whose work item can't be read and isn't in the recycle bin */
+  unverifiedEntryIds: Set<string>;
+  /** Deletes an orphaned or unverified entry; rejects with a message the row shows */
   onDeleteOrphan: (entry: TimeEntry) => Promise<void>;
   /** Web URL of a work item, so live entries can be deleted from its form */
   workItemUrl?: (id: number) => string;
@@ -34,6 +36,7 @@ export const EntriesTable: React.FC<EntriesTableProps> = ({
   entries,
   metadata,
   orphanEntryIds,
+  unverifiedEntryIds,
   onDeleteOrphan,
   workItemUrl,
 }) => {
@@ -47,13 +50,16 @@ export const EntriesTable: React.FC<EntriesTableProps> = ({
   const workItemText = (entry: TimeEntry) => {
     if (orphanEntryIds.has(entry.id)) return orphanLabel(entry.workItemId);
     const meta = metadata.get(entry.workItemId);
-    return meta ? `#${entry.workItemId} ${meta.title}` : `#${entry.workItemId} (no read access)`;
+    return meta ? `#${entry.workItemId} ${meta.title}` : `#${entry.workItemId} (unreadable)`;
   };
 
   const rows = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return entries
-      .filter((entry) => !orphansOnly || orphanEntryIds.has(entry.id))
+      .filter(
+        (entry) =>
+          !orphansOnly || orphanEntryIds.has(entry.id) || unverifiedEntryIds.has(entry.id),
+      )
       .filter(
         (entry) =>
           !needle ||
@@ -65,7 +71,7 @@ export const EntriesTable: React.FC<EntriesTableProps> = ({
       .sort(
         (a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt),
       );
-  }, [entries, metadata, orphanEntryIds, query, orphansOnly]);
+  }, [entries, metadata, orphanEntryIds, unverifiedEntryIds, query, orphansOnly]);
 
   const handleDelete = async (entry: TimeEntry) => {
     setDeletingId(entry.id);
@@ -108,7 +114,8 @@ export const EntriesTable: React.FC<EntriesTableProps> = ({
               setLimit(PAGE_SIZE);
             }}
           />
-          Orphaned only ({entries.filter((e) => orphanEntryIds.has(e.id)).length})
+          Orphaned &amp; unverified only (
+          {entries.filter((e) => orphanEntryIds.has(e.id) || unverifiedEntryIds.has(e.id)).length})
         </label>
       </div>
 
@@ -128,6 +135,8 @@ export const EntriesTable: React.FC<EntriesTableProps> = ({
           <tbody>
             {rows.slice(0, limit).map((entry) => {
               const orphaned = orphanEntryIds.has(entry.id);
+              const unverified = unverifiedEntryIds.has(entry.id);
+              const deletable = orphaned || unverified;
               const confirming = confirmingId === entry.id;
               const deleting = deletingId === entry.id;
 
@@ -156,6 +165,14 @@ export const EntriesTable: React.FC<EntriesTableProps> = ({
                           Orphaned
                         </span>
                       )}
+                      {unverified && (
+                        <span
+                          className="shrink-0 rounded border border-amber-500/60 px-1.5 text-xs text-amber-600 dark:text-amber-400"
+                          title="Can't be read and isn't in the recycle bin — probably permanently deleted, possibly restricted"
+                        >
+                          Unverified
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td className="whitespace-nowrap px-3 py-2">{entry.userDisplayName}</td>
@@ -167,52 +184,61 @@ export const EntriesTable: React.FC<EntriesTableProps> = ({
                     {entry.hours.toFixed(2)}
                   </td>
                   <td className="whitespace-nowrap px-3 py-1.5 text-right">
-                    {!orphaned ? (
-                      workItemUrl && (
+                    <div className="flex items-center justify-end gap-1">
+                      {!orphaned && workItemUrl && (
                         <a
                           href={workItemUrl(entry.workItemId)}
                           target="_blank"
                           rel="noreferrer"
-                          title="Open the work item to edit or delete this entry in its Time Sheet tab"
+                          title={
+                            unverified
+                              ? "Open the work item to check whether it still exists"
+                              : "Open the work item to edit or delete this entry in its Time Sheet tab"
+                          }
                           className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                           Open
                         </a>
-                      )
-                    ) : confirming ? (
-                      <div className="flex items-center justify-end gap-1">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-7"
-                          onClick={() => setConfirmingId(null)}
-                          disabled={deleting}
-                        >
-                          Cancel
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          className="h-7"
-                          onClick={() => handleDelete(entry)}
-                          disabled={deleting}
-                        >
-                          {deleting ? "Deleting..." : "Delete"}
-                        </Button>
-                      </div>
-                    ) : (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7"
-                        title="Delete orphaned entry"
-                        aria-label={`Delete ${entry.userDisplayName}'s orphaned entry on ${entry.date}`}
-                        onClick={() => setConfirmingId(entry.id)}
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    )}
+                      )}
+                      {deletable &&
+                        (confirming ? (
+                          <>
+                            {unverified && (
+                              <span className="text-xs text-destructive">May be restricted</span>
+                            )}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7"
+                              onClick={() => setConfirmingId(null)}
+                              disabled={deleting}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              className="h-7"
+                              onClick={() => handleDelete(entry)}
+                              disabled={deleting}
+                            >
+                              {deleting ? "Deleting..." : "Delete"}
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7"
+                            title={unverified ? "Delete unverified entry" : "Delete orphaned entry"}
+                            aria-label={`Delete ${entry.userDisplayName}'s ${unverified ? "unverified" : "orphaned"} entry on ${entry.date}`}
+                            onClick={() => setConfirmingId(entry.id)}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        ))}
+                    </div>
                     {errors[entry.id] && (
                       <div className="mt-1 text-xs text-destructive">{errors[entry.id]}</div>
                     )}
